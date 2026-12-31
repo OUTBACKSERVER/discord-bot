@@ -33,6 +33,9 @@ try {
 
 const TOKEN = process.env.DISCORD_BOT_TOKEN;
 const CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
+// Status alerts (node/service transitions) + purchase alerts go here.
+// Falls back to the main channel when unset.
+const ALERTS_CHANNEL_ID = process.env.DISCORD_ALERTS_CHANNEL_ID || CHANNEL_ID;
 const OWNER_ID = process.env.DISCORD_OWNER_ID;
 const POLL_MS = Number(process.env.DISCORD_BOT_POLL_MS ?? 15000);
 const STATE_FILE = join(ROOT, ".discord-bot-state.json");
@@ -41,16 +44,28 @@ type State = {
   lastUserAt: string;
   seenOrders: string[];
   nodeStatus: Record<string, string>;
+  serviceStatus: Record<string, string>;
+  svcSince: Record<string, string>;
+  nodeSince: Record<string, string>;
+  statusMsgId?: string;
+  servicesPrimed?: boolean;
   primed?: boolean;
 };
 
 function loadState(): State {
   try {
     if (existsSync(STATE_FILE)) {
-      return { lastUserAt: "", seenOrders: [], nodeStatus: {}, ...JSON.parse(readFileSync(STATE_FILE, "utf8")) };
+      return {
+        lastUserAt: "", seenOrders: [], nodeStatus: {}, serviceStatus: {},
+        svcSince: {}, nodeSince: {},
+        ...JSON.parse(readFileSync(STATE_FILE, "utf8")),
+      };
     }
   } catch {}
-  return { lastUserAt: new Date(0).toISOString(), seenOrders: [], nodeStatus: {} };
+  return {
+    lastUserAt: new Date(0).toISOString(), seenOrders: [], nodeStatus: {}, serviceStatus: {},
+    svcSince: {}, nodeSince: {},
+  };
 }
 
 function saveState(s: State) {
@@ -58,18 +73,44 @@ function saveState(s: State) {
   writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
 }
 
-async function post(content: string) {
-  if (!TOKEN || !CHANNEL_ID) return;
-  const res = await fetch(`https://discord.com/api/v10/channels/${CHANNEL_ID}/messages`, {
+type DiscordPayload = { content?: string; embeds?: EmbedBuilder[] };
+
+async function postTo(channelId: string | undefined, payload: DiscordPayload) {
+  if (!TOKEN || !channelId) return;
+  const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bot ${TOKEN}` },
-    body: JSON.stringify({ content: content.slice(0, 1900) }),
+    body: JSON.stringify({
+      ...(payload.content ? { content: payload.content.slice(0, 1900) } : {}),
+      ...(payload.embeds?.length ? { embeds: payload.embeds } : {}),
+    }),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     console.error(`[discord] POST failed ${res.status}: ${body.slice(0, 200)}`);
   }
 }
+
+const post = (payload: DiscordPayload) => postTo(CHANNEL_ID, payload);
+const alert = (payload: DiscordPayload) => postTo(ALERTS_CHANNEL_ID, payload);
+
+const fmtDur = (ms: number) => {
+  const m = Math.max(0, Math.floor(ms / 60_000));
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+};
+const isDown = (s: string) => s === "OFFLINE" || s === "MAJOR_OUTAGE";
+
+const STATUS_ICON: Record<string, string> = {
+  OPERATIONAL: "🟢", DEGRADED: "🟡", MAINTENANCE: "🟠", MAJOR_OUTAGE: "🔴", OFFLINE: "🔴",
+};
+const STATUS_COLOR: Record<string, number> = {
+  OPERATIONAL: 0x57f287, DEGRADED: 0xfee75c, MAINTENANCE: 0x5865f2, MAJOR_OUTAGE: 0xed4245, OFFLINE: 0xed4245,
+};
+const statusLabel = (s: string) => s.toLowerCase().replace(/_/g, " ");
 
 /** git pull + install + prisma generate. Returns true if an update was applied. */
 async function runSelfUpdate(): Promise<boolean> {
@@ -96,6 +137,98 @@ function restart() {
 
 const money = (cents: number, currency: string) =>
   `${currency.toUpperCase() === "EUR" ? "€" : currency.toUpperCase() === "GBP" ? "£" : "$"}${(cents / 100).toFixed(2)}`;
+
+/** Render an order.config JSON blob as "**Key:** value" lines. */
+function configLines(config: unknown): string[] {
+  if (!config || typeof config !== "object" || Array.isArray(config)) return [];
+  return Object.entries(config as Record<string, unknown>)
+    .filter(([, v]) => v !== "" && v !== null && v !== undefined)
+    .map(([k, v]) => {
+      const label = k.replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase());
+      const val = typeof v === "object" ? JSON.stringify(v) : String(v);
+      return `**${label}:** ${val}`;
+    });
+}
+
+/** Rich embed for VPS/dedicated purchases — everything needed to provision. */
+function purchaseEmbed(o: {
+  name: string; totalCents: number; currency: string; billingPeriod: string; months: number;
+  status: string; config: unknown; product: { name: string; type: string; cpuCores: number; cpuThreads: number; memoryMb: number; diskMb: number; bandwidth: string };
+  user: { username: string }; orderId?: string;
+}) {
+  const isVps = o.product.type === "vps";
+  const specs = [
+    o.product.cpuCores ? `${o.product.cpuCores}c/${o.product.cpuThreads || o.product.cpuCores}t` : "",
+    o.product.memoryMb ? `${Math.round(o.product.memoryMb / 1024)}GB RAM` : "",
+    o.product.diskMb ? `${Math.round(o.product.diskMb / 1024)}GB disk` : "",
+    o.product.bandwidth || "",
+  ].filter(Boolean).join(" · ") || "—";
+
+  const embed = new EmbedBuilder()
+    .setTitle(`🛒 New ${isVps ? "VPS" : "Dedicated Server"} order`)
+    .setColor(0xf0b232)
+    .setDescription(`**${o.user.username}** bought **${o.product.name}** — ${money(o.totalCents, o.currency)} (${o.billingPeriod} × ${o.months})`)
+    .addFields(
+      { name: "Plan", value: o.product.name, inline: true },
+      { name: "Status", value: statusLabel(o.status), inline: true },
+      { name: "Specs", value: specs, inline: false },
+    );
+
+  const lines = configLines(o.config);
+  if (lines.length) embed.addFields({ name: "Customer configuration", value: lines.join("\n").slice(0, 1024) });
+  if (o.name) embed.addFields({ name: "Server name", value: `\`${o.name}\``, inline: true });
+  embed.setTimestamp();
+  return embed;
+}
+
+function signupEmbed(u: { username: string; createdAt: Date }) {
+  return new EmbedBuilder()
+    .setTitle("👤 New user")
+    .setColor(0x5865f2)
+    .addFields({ name: "Username", value: `\`${u.username}\``, inline: true })
+    .setTimestamp(u.createdAt);
+}
+
+function orderEmbed(o: {
+  name: string; totalCents: number; currency: string; billingPeriod: string; months: number;
+  status: string; error?: string | null;
+  product: { name: string; type: string }; game?: { name: string } | null; user: { username: string };
+}) {
+  const kind = o.game?.name ?? `${o.product.type === "dedicated" ? "Dedicated" : o.product.type === "vps" ? "VPS" : "Game"} — ${o.product.name}`;
+  const failed = o.status === "FAILED";
+  const provisioned = o.status === "PROVISIONED";
+  const embed = new EmbedBuilder()
+    .setTitle(failed ? "❌ Order failed" : provisioned ? "✅ Server provisioned" : "🛒 New order")
+    .setColor(failed ? 0xed4245 : provisioned ? 0x57f287 : 0x5865f2)
+    .addFields(
+      { name: "Item", value: kind, inline: false },
+      { name: "Customer", value: `\`${o.user.username}\``, inline: true },
+      { name: "Total", value: money(o.totalCents, o.currency), inline: true },
+      { name: "Billing", value: `${o.billingPeriod} × ${o.months}`, inline: true },
+    );
+  if (o.name) embed.addFields({ name: "Name", value: `\`${o.name}\``, inline: true });
+  if (o.error) embed.addFields({ name: "Error", value: o.error.slice(0, 900) });
+  embed.setTimestamp();
+  return embed;
+}
+
+function nodeAlertEmbed(name: string, region: string, status: string, message = "") {
+  const embed = new EmbedBuilder()
+    .setTitle(`${STATUS_ICON[status] ?? "⚪"} Node ${statusLabel(status)}`)
+    .setColor(STATUS_COLOR[status] ?? 0x99aab5)
+    .addFields({ name: "Node", value: region ? `${name} (${region})` : name })
+    .setTimestamp();
+  if (message) embed.setDescription(message);
+  return embed;
+}
+
+function serviceAlertEmbed(label: string, status: string, message: string) {
+  return new EmbedBuilder()
+    .setTitle(`${STATUS_ICON[status] ?? "⚪"} ${label}: ${statusLabel(status)}`)
+    .setColor(STATUS_COLOR[status] ?? 0x99aab5)
+    .setDescription(message || statusLabel(status))
+    .setTimestamp();
+}
 
 async function main() {
   if (!TOKEN || !CHANNEL_ID) {
@@ -127,20 +260,141 @@ async function main() {
 
   console.log(`[discord-bot] Polling every ${POLL_MS / 1000}s → channel ${CHANNEL_ID}`);
 
-  // Prime node statuses silently.
+  // Prime node + service statuses silently so we only alert on real transitions.
   const nodes = await prisma.node.findMany({ select: { id: true, name: true, status: true } });
   for (const n of nodes) state.nodeStatus[n.id] = n.status;
+  const svcRows = await prisma.serviceStatus.findMany({ select: { key: true, status: true, updatedAt: true } });
+  for (const s of svcRows) {
+    state.serviceStatus[s.key] = s.status;
+    state.svcSince[s.key] = s.updatedAt.toISOString();
+  }
+  state.servicesPrimed = true;
+  for (const n of nodes) state.nodeSince[n.id] = new Date().toISOString();
   saveState(state);
+
+  // ---- Live status board: one message in the alerts channel, edited every
+  // poll with current status + uptime/downtime. ----
+  const SVC_STALE_MS = 3 * 60_000;
+  const NODE_STALE_MS = 60_000;
+
+  async function refreshStatusBoard() {
+    const since24h = new Date(Date.now() - 24 * 3600_000);
+    const [services, metrics, nodes, nodeStatRows] = await Promise.all([
+      prisma.serviceStatus.findMany({ orderBy: { key: "asc" } }),
+      prisma.serviceMetric.findMany({
+        where: { checkedAt: { gte: since24h } },
+        select: { key: true, status: true },
+      }),
+      prisma.node.findMany({
+        select: { id: true, name: true, region: true, status: true, maintenance: true, lastSeenAt: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.$queryRaw<{ nodeId: string; status: string; message: string }[]>`
+        SELECT "nodeId", status, message FROM "NodeStatus"`,
+    ]);
+    const nodeStatMap = new Map(nodeStatRows.map((r) => [r.nodeId, r]));
+    const metricMap = new Map<string, { total: number; up: number }>();
+    for (const m of metrics) {
+      const e = metricMap.get(m.key) ?? { total: 0, up: 0 };
+      e.total++;
+      if (m.status !== "MAJOR_OUTAGE" && m.status !== "OFFLINE") e.up++;
+      metricMap.set(m.key, e);
+    }
+
+    let overall = "OPERATIONAL";
+    const worst = (a: string, b: string) =>
+      ({ OPERATIONAL: 0, DEGRADED: 1, MAINTENANCE: 1, MAJOR_OUTAGE: 2, OFFLINE: 2 } as Record<string, number>)[b] >
+      ({ OPERATIONAL: 0, DEGRADED: 1, MAINTENANCE: 1, MAJOR_OUTAGE: 2, OFFLINE: 2 } as Record<string, number>)[a]
+        ? b
+        : a;
+
+    const embed = new EmbedBuilder()
+      .setTitle("OutbackServers — Live Status")
+      .setColor(0x5865f2)
+      .setTimestamp();
+
+    for (const s of services) {
+      const stale = Date.now() - new Date(s.updatedAt).getTime() > SVC_STALE_MS;
+      const eff = stale ? "OFFLINE" : s.status;
+      overall = worst(overall, eff);
+      const met = metricMap.get(s.key);
+      const uptime = met?.total ? ` · 24h uptime ${((met.up / met.total) * 100).toFixed(1)}%` : "";
+      const sinceMs = Date.now() - new Date(state.svcSince[s.key] ?? s.updatedAt).getTime();
+      const streak = `${isDown(eff) ? "down" : "up"} ${fmtDur(sinceMs)}`;
+      embed.addFields({
+        name: `${STATUS_ICON[eff] ?? "⚪"} ${s.label}`,
+        value: `**${statusLabel(eff)}**${stale ? " (no recent check)" : ""}${uptime}\n${streak}`,
+        inline: true,
+      });
+    }
+
+    const nodeLines: string[] = [];
+    for (const n of nodes) {
+      const stat = nodeStatMap.get(n.id);
+      const stale = !n.lastSeenAt || Date.now() - n.lastSeenAt.getTime() > NODE_STALE_MS;
+      const eff = stale ? "OFFLINE" : n.maintenance ? "MAINTENANCE" : (stat?.status ?? n.status);
+      overall = worst(overall, eff);
+      const sinceMs = Date.now() - new Date(state.nodeSince[n.id] ?? Date.now()).getTime();
+      nodeLines.push(
+        `${STATUS_ICON[eff] ?? "⚪"} **${n.name}**${n.region ? ` (${n.region})` : ""} — ${statusLabel(eff)} · ${isDown(eff) ? "down" : "up"} ${fmtDur(sinceMs)}`,
+      );
+    }
+    if (nodeLines.length) {
+      let chunk = "";
+      let idx = 0;
+      for (const line of nodeLines) {
+        if ((chunk + line + "\n").length > 1000) {
+          idx++;
+          embed.addFields({ name: idx === 1 ? "🖥️ Nodes" : "Nodes (cont.)", value: chunk.trim() });
+          chunk = "";
+        }
+        chunk += line + "\n";
+      }
+      if (chunk) {
+        idx++;
+        embed.addFields({ name: idx === 1 ? "🖥️ Nodes" : "Nodes (cont.)", value: chunk.trim() });
+      }
+    } else {
+      embed.addFields({ name: "🖥️ Nodes", value: "No nodes registered." });
+    }
+
+    embed.setColor(STATUS_COLOR[overall] ?? 0x99aab5);
+    embed.setDescription(`**Overall:** ${statusLabel(overall)} — refreshes every ${POLL_MS / 1000}s`);
+
+    // Edit the existing board message; post a new one if it's gone.
+    const headers = { "Content-Type": "application/json", Authorization: `Bot ${TOKEN}` };
+    const base = `https://discord.com/api/v10/channels/${ALERTS_CHANNEL_ID}/messages`;
+    const body = JSON.stringify({ embeds: [embed] });
+    if (state.statusMsgId) {
+      const r = await fetch(`${base}/${state.statusMsgId}`, { method: "PATCH", headers, body });
+      if (r.ok) return;
+      state.statusMsgId = undefined;
+    }
+    const r = await fetch(base, { method: "POST", headers, body });
+    if (r.ok) {
+      const j = (await r.json()) as { id?: string };
+      if (j.id) state.statusMsgId = j.id;
+    } else {
+      console.error(`[discord-bot] status board POST failed ${r.status}`);
+    }
+  }
 
   setInterval(async () => {
     try {
-      // Self-report heartbeat — the status page/embed reads this row. If the
-      // bot dies the row goes stale and shows offline.
+      // Self-report heartbeat — the status page/embed/board reads these rows.
+      // Status reflects the real gateway state; if the bot dies the rows go
+      // stale and everything shows offline. latencyMs = gateway ping.
+      const gwReady = client?.isReady() ?? false;
+      const gwStatus = gwReady ? "OPERATIONAL" : "DEGRADED";
+      const gwMessage = gwReady ? "Gateway connected + DB polling" : "Gateway disconnected";
       await prisma.$executeRaw`
         INSERT INTO "ServiceStatus" (id, key, label, status, message, "updatedAt")
-        VALUES (${randomUUID()}, 'discord-bot', 'Discord Bot', 'OPERATIONAL'::"HealthStatus", 'Gateway + DB polling', NOW())
+        VALUES (${randomUUID()}, 'discord-bot', 'Discord Bot', ${gwStatus}::"HealthStatus", ${gwMessage}, NOW())
         ON CONFLICT (key) DO UPDATE
-        SET status = 'OPERATIONAL'::"HealthStatus", message = 'Gateway + DB polling', "updatedAt" = NOW()`;
+        SET status = ${gwStatus}::"HealthStatus", message = ${gwMessage}, "updatedAt" = NOW()`;
+      await prisma.$executeRaw`
+        INSERT INTO "ServiceMetric" (id, key, status, "latencyMs", "checkedAt")
+        VALUES (${randomUUID()}, 'discord-bot', ${gwStatus}::"HealthStatus", ${client?.ws.ping ?? null}, NOW())`;
 
       // ---- New signups ----
       const users = await prisma.user.findMany({
@@ -150,7 +404,7 @@ async function main() {
         select: { id: true, username: true, email: true, createdAt: true },
       });
       for (const u of users) {
-        await post(`👤 **New signup:** \`${u.username}\` (${u.email})`);
+        await post({ embeds: [signupEmbed(u)] });
       }
       if (users.length) {
         state.lastUserAt = users[users.length - 1].createdAt.toISOString();
@@ -167,7 +421,7 @@ async function main() {
         take: 50,
         include: {
           user: { select: { username: true } },
-          product: { select: { name: true, type: true } },
+          product: { select: { name: true, type: true, cpuCores: true, cpuThreads: true, memoryMb: true, diskMb: true, bandwidth: true } },
           game: { select: { name: true } },
         },
       });
@@ -176,32 +430,67 @@ async function main() {
         seen.add(o.id);
         state.seenOrders.push(o.id);
 
-        const kind = o.game?.name ?? `${o.product.type === "dedicated" ? "Dedicated" : o.product.type === "vps" ? "VPS" : "Game"} — ${o.product.name}`;
-        const who = `\`${o.user.username}\``;
+        const isPlan = o.product.type === "vps" || o.product.type === "dedicated";
+
+        // VPS/dedicated purchases get a provisioning embed in the activity channel.
+        if (isPlan && o.status !== "FAILED") {
+          await post({ embeds: [purchaseEmbed({ ...o, orderId: o.id })] });
+        }
 
         if (o.status === "FAILED") {
-          await post(`❌ **Order failed:** ${kind} — ${who} — ${money(o.totalCents, o.currency)}\n${o.error ? `Error: ${o.error.slice(0, 300)}` : ""}`);
+          await post({ embeds: [orderEmbed(o)] });
         } else if (o.status === "PAID") {
-          await post(`🛒 **New order:** ${kind} — ${who} — ${money(o.totalCents, o.currency)} (${o.billingPeriod})`);
+          await post({ embeds: [orderEmbed(o)] });
         } else if (o.status === "PROVISIONED") {
-          await post(`✅ **Server provisioned:** ${o.name || kind} — ${who}`);
+          await post({ embeds: [orderEmbed(o)] });
         }
       }
 
-      // ---- Node status changes ----
-      const freshNodes = await prisma.node.findMany({ select: { id: true, name: true, status: true, region: true } });
+      // ---- Node status changes → alerts channel ----
+      // Effective status matches !status / the status page: a node with no
+      // heartbeat in 60s is OFFLINE even if its last report said operational.
+      const NODE_STALE_MS = 60_000;
+      const [freshNodes, nodeStatRows] = await Promise.all([
+        prisma.node.findMany({
+          select: { id: true, name: true, status: true, region: true, maintenance: true, lastSeenAt: true },
+        }),
+        prisma.$queryRaw<{ nodeId: string; status: string; message: string }[]>`
+          SELECT "nodeId", status, message FROM "NodeStatus"`,
+      ]);
+      const nodeStatMap = new Map(nodeStatRows.map((r) => [r.nodeId, r]));
       for (const n of freshNodes) {
+        const stat = nodeStatMap.get(n.id);
+        const stale = !n.lastSeenAt || Date.now() - n.lastSeenAt.getTime() > NODE_STALE_MS;
+        const eff = stale ? "OFFLINE" : n.maintenance ? "MAINTENANCE" : (stat?.status ?? n.status);
         const prev = state.nodeStatus[n.id];
-        if (prev !== undefined && prev !== n.status) {
-          const label = n.region ? `${n.name} (${n.region})` : n.name;
-          if (n.status === "OPERATIONAL") await post(`🟢 **Node online:** ${label}`);
-          else if (n.status === "DEGRADED") await post(`🟡 **Node degraded:** ${label}`);
-          else if (n.status === "OFFLINE") await post(`🔴 **Node offline:** ${label}`);
-          else if (n.status === "MAJOR_OUTAGE") await post(`🔴 **Node major outage:** ${label}`);
-          else if (n.status === "MAINTENANCE") await post(`🟠 **Node maintenance:** ${label}`);
+        if (prev !== undefined && prev !== eff) {
+          state.nodeSince[n.id] = new Date().toISOString();
+          await alert({
+            embeds: [nodeAlertEmbed(n.name, n.region, eff, stale ? "No heartbeat" : stat?.message ?? "")],
+          });
         }
-        state.nodeStatus[n.id] = n.status;
+        state.nodeStatus[n.id] = eff;
       }
+
+      // ---- Service status changes (website/panel/bot) → alerts channel ----
+      const freshServices = await prisma.serviceStatus.findMany({
+        select: { key: true, label: true, status: true, message: true, updatedAt: true },
+      });
+      for (const s of freshServices) {
+        const stale = Date.now() - new Date(s.updatedAt).getTime() > SVC_STALE_MS;
+        const eff = stale ? "OFFLINE" : s.status;
+        const prev = state.serviceStatus[s.key];
+        if (state.servicesPrimed && prev !== undefined && prev !== eff) {
+          state.svcSince[s.key] = new Date().toISOString();
+          await alert({
+            embeds: [serviceAlertEmbed(s.label, eff, stale ? "No recent check" : s.message)],
+          });
+        }
+        state.serviceStatus[s.key] = eff;
+      }
+
+      // ---- Live status board (edited in place every poll) ----
+      await refreshStatusBoard().catch((e) => console.error("[discord-bot] status board error:", e));
 
       saveState(state);
     } catch (err) {
@@ -234,19 +523,27 @@ async function main() {
           await reply(`Pong! Gateway latency: ${client.ws.ping}ms`);
           break;
 
-        case "help":
-          await reply(
-            [
-              "**Commands:**",
-              "`!ping` — check the bot is alive",
-              "`!help` — this message",
-              "`!status` — node status overview",
-              "`!orders [n]` — recent orders (default 5)",
-              "`!users` — total registered users",
-              OWNER_ID ? "`!update` — pull latest code and restart (owner only)" : null,
-            ].filter(Boolean).join("\n"),
-          );
+        case "help": {
+          const embed = new EmbedBuilder()
+            .setTitle("OutbackServers Bot — Commands")
+            .setColor(0x5865f2)
+            .setDescription("Manage and monitor your game/VPS hosting from Discord.")
+            .addFields(
+              { name: "`!ping`", value: "Check the bot is alive + latency", inline: true },
+              { name: "`!status`", value: "Live status of website, panel, bot and nodes", inline: true },
+              { name: "`!orders [n]`", value: "Recent orders (default 5, max 15)", inline: true },
+              { name: "`!users`", value: "Total registered users", inline: true },
+              { name: "`!help`", value: "Show this message", inline: true },
+              ...(OWNER_ID ? [
+                { name: "`!update`", value: "Pull latest code and restart (owner only)", inline: true },
+                { name: "`!test`", value: "Send sample notifications to both channels (owner only)", inline: true },
+              ] : []),
+            )
+            .setFooter({ text: "OutbackServers" })
+            .setTimestamp();
+          await msg.reply({ embeds: [embed] });
           break;
+        }
 
         case "status": {
           type SvcRow = { key: string; label: string; status: string; message: string; updatedAt: Date };
@@ -260,7 +557,6 @@ async function main() {
             prisma.$queryRaw<NodeStatRow[]>`SELECT "nodeId", status, message FROM "NodeStatus"`,
           ]);
 
-          const svcMap = new Map(svcRows.map((r) => [r.key, r]));
           const nodeStatMap = new Map(nodeStatRows.map((r) => [r.nodeId, r]));
           const SVC_STALE_MS = 3 * 60_000;
           const NODE_STALE_MS = 60_000;
@@ -275,17 +571,22 @@ async function main() {
           let overall = "OPERATIONAL";
           const fields: { name: string; value: string; inline?: boolean }[] = [];
 
-          for (const key of ["website", "panel", "discord-bot"]) {
-            const row = svcMap.get(key);
-            let status = row?.status ?? "OFFLINE";
-            let note = row?.message ?? "";
+          // Show every service the monitor/bot reports — website, panel,
+          // database, discord-bot, and anything added later.
+          const svcOrder = ["website", "panel", "database", "discord-bot"];
+          const sortedSvcs = [...svcRows].sort(
+            (a, b) => (svcOrder.indexOf(a.key) + 1 || 99) - (svcOrder.indexOf(b.key) + 1 || 99),
+          );
+          for (const row of sortedSvcs) {
+            let status = row.status ?? "OFFLINE";
+            let note = row.message ?? "";
             if (row && Date.now() - new Date(row.updatedAt).getTime() > SVC_STALE_MS) {
               status = "OFFLINE";
               note = "No recent check";
             }
             overall = worst(overall, status);
             fields.push({
-              name: `${icon(status)} ${row?.label ?? key}`,
+              name: `${icon(status)} ${row.label ?? row.key}`,
               value: `**${status.toLowerCase().replace(/_/g, " ")}**${note ? ` — ${note}` : ""}`,
               inline: true,
             });
@@ -356,6 +657,33 @@ async function main() {
         case "users": {
           const count = await prisma.user.count();
           await reply(`**Users:** ${count} registered`);
+          break;
+        }
+
+        case "test": {
+          if (!OWNER_ID || msg.author.id !== OWNER_ID) {
+            await reply("⛔ Only the bot owner can run !test.");
+            break;
+          }
+          await reply("🧪 Sending test notifications to both channels…");
+          const sampleOrder = {
+            name: "test-server", totalCents: 999, currency: "USD", billingPeriod: "month", months: 1,
+            status: "PAID", error: null,
+            product: { name: "Sample VPS 4GB", type: "vps", cpuCores: 2, cpuThreads: 4, memoryMb: 4096, diskMb: 81920, bandwidth: "1Gbps" },
+            user: { username: "testuser" },
+          };
+          const samplePlanOrder = {
+            ...sampleOrder,
+            config: { os: "Ubuntu 24.04", ips: "1", region: "us-east", extras: { ram: "0", storage: "0" } },
+          };
+          // Activity channel samples
+          await post({ embeds: [signupEmbed({ username: "testuser", createdAt: new Date() })] });
+          await post({ embeds: [orderEmbed(sampleOrder)] });
+          await post({ embeds: [purchaseEmbed(samplePlanOrder)] });
+          // Alerts channel samples
+          await alert({ embeds: [nodeAlertEmbed("test-node-01", "us-east", "OFFLINE")] });
+          await alert({ embeds: [serviceAlertEmbed("Website", "MAJOR_OUTAGE", "fetch failed")] });
+          await msg.channel.send("✅ Test notifications sent — check both channels.");
           break;
         }
 

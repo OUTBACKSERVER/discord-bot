@@ -308,3 +308,25 @@ model ExternalNode {
   status     String           @default("unknown")
   lastSeenAt DateTime?
 }
+
+// Written by the status monitor and this bot's heartbeat — read for !status
+// and polled for service up/down alerts.
+model ServiceStatus {
+  id        String       @id @default(cuid())
+  key       String       @unique
+  label     String
+  status    HealthStatus @default(OPERATIONAL)
+  message   String       @default("")
+  updatedAt DateTime     @updatedAt
+}
+
+// Written by the status monitor — read for 24h uptime on the status board.
+model ServiceMetric {
+  id        String       @id @default(cuid())
+  key       String
+  status    HealthStatus
+  latencyMs Int?
+  checkedAt DateTime     @default(now())
+
+  @@index([key, checkedAt])
+}
