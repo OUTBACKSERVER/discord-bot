@@ -532,7 +532,7 @@ async function main() {
               { name: "`!ping`", value: "Check the bot is alive + latency", inline: true },
               { name: "`!status`", value: "Live status of website, panel, bot and nodes", inline: true },
               { name: "`!orders [n]`", value: "Recent orders (default 5, max 15)", inline: true },
-              { name: "`!users`", value: "Total registered users", inline: true },
+              { name: "`!users`", value: "List all registered users", inline: true },
               { name: "`!help`", value: "Show this message", inline: true },
               ...(OWNER_ID ? [
                 { name: "`!update`", value: "Pull latest code and restart (owner only)", inline: true },
@@ -655,8 +655,35 @@ async function main() {
         }
 
         case "users": {
-          const count = await prisma.user.count();
-          await reply(`**Users:** ${count} registered`);
+          const [count, users] = await Promise.all([
+            prisma.user.count(),
+            prisma.user.findMany({
+              select: { username: true },
+              orderBy: { createdAt: "asc" },
+              take: 250,
+            }),
+          ]);
+          const embed = new EmbedBuilder()
+            .setTitle(`👥 ${count} registered user${count === 1 ? "" : "s"}`)
+            .setColor(0x5865f2);
+          let chunk = "";
+          let idx = 0;
+          for (const u of users) {
+            const line = `\`${u.username}\`\n`;
+            if ((chunk + line).length > 1000) {
+              idx++;
+              embed.addFields({ name: idx === 1 ? "Users" : "Users (cont.)", value: chunk.trim() });
+              chunk = "";
+            }
+            chunk += line;
+          }
+          if (chunk) {
+            idx++;
+            embed.addFields({ name: idx === 1 ? "Users" : "Users (cont.)", value: chunk.trim() });
+          }
+          if (!users.length) embed.setDescription("No users yet.");
+          if (count > users.length) embed.setFooter({ text: `Showing first ${users.length} of ${count}` });
+          await msg.reply({ embeds: [embed] });
           break;
         }
 
@@ -695,10 +722,10 @@ async function main() {
           await reply("🔄 Checking for updates…");
           try {
             if (await runSelfUpdate()) {
-              await msg.channel.send("✅ Update applied — restarting now.");
+              await msg.channel.send("✅ **Done updating** — restarting now.");
               restart();
             } else {
-              await msg.channel.send("✅ Already up to date.");
+              await msg.channel.send("✅ **Done** — already up to date.");
             }
           } catch (e) {
             await msg.channel.send(`❌ Update failed: ${e instanceof Error ? e.message.slice(0, 300) : "unknown error"}`);
