@@ -10,6 +10,7 @@
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
+    "discord.js": "^14.29.0",
     "pg": "^8.23.1",
     "tsx": "^4.23.16"
   },
