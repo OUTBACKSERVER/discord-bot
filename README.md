@@ -5,6 +5,7 @@ Discord bot for OutbackServers. Polls the shared database for activity and also 
 **Activity channel** (`DISCORD_CHANNEL_ID`):
 
 - 👤 New user signups
+- 💝 New paid donations (donor, amount, payment method, message)
 - 🛒 New paid orders (game servers, VPS, dedicated)
 - 🛒 VPS & dedicated purchases — rich embed with the customer's chosen region, OS, IPs, extras, plan specs and price, so you know exactly what to provision
 - ✅ Server provisioned / ❌ Order failed (with error)

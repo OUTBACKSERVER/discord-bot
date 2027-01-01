@@ -3,6 +3,7 @@
  *
  * Polls the database and posts to a Discord channel via the bot REST API:
  *   - new user signups
+ *   - new paid donations
  *   - new paid orders (game servers, VPS, dedicated)
  *   - failed orders
  *   - node online/offline/degraded/maintenance transitions
@@ -43,12 +44,14 @@ const STATE_FILE = join(ROOT, ".discord-bot-state.json");
 type State = {
   lastUserAt: string;
   seenOrders: string[];
+  seenPayments: string[];
   nodeStatus: Record<string, string>;
   serviceStatus: Record<string, string>;
   svcSince: Record<string, string>;
   nodeSince: Record<string, string>;
   statusMsgId?: string;
   servicesPrimed?: boolean;
+  paymentsPrimed?: boolean;
   primed?: boolean;
 };
 
@@ -56,20 +59,21 @@ function loadState(): State {
   try {
     if (existsSync(STATE_FILE)) {
       return {
-        lastUserAt: "", seenOrders: [], nodeStatus: {}, serviceStatus: {},
+        lastUserAt: "", seenOrders: [], seenPayments: [], nodeStatus: {}, serviceStatus: {},
         svcSince: {}, nodeSince: {},
         ...JSON.parse(readFileSync(STATE_FILE, "utf8")),
       };
     }
   } catch {}
   return {
-    lastUserAt: new Date(0).toISOString(), seenOrders: [], nodeStatus: {}, serviceStatus: {},
+    lastUserAt: new Date(0).toISOString(), seenOrders: [], seenPayments: [], nodeStatus: {}, serviceStatus: {},
     svcSince: {}, nodeSince: {},
   };
 }
 
 function saveState(s: State) {
   s.seenOrders = s.seenOrders.slice(-1000);
+  s.seenPayments = s.seenPayments.slice(-1000);
   writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
 }
 
@@ -135,8 +139,11 @@ function restart() {
   setTimeout(() => process.exit(0), 1500);
 }
 
-const money = (cents: number, currency: string) =>
-  `${currency.toUpperCase() === "EUR" ? "€" : currency.toUpperCase() === "GBP" ? "£" : "$"}${(cents / 100).toFixed(2)}`;
+const money = (cents: number, currency: string) => {
+  const c = currency.toUpperCase();
+  const sym = c === "AUD" ? "A$" : c === "USD" ? "US$" : c === "EUR" ? "€" : c === "GBP" ? "£" : "$";
+  return `${sym}${(cents / 100).toFixed(2)}`;
+};
 
 /** Render an order.config JSON blob as "**Key:** value" lines. */
 function configLines(config: unknown): string[] {
@@ -178,6 +185,24 @@ function purchaseEmbed(o: {
   if (lines.length) embed.addFields({ name: "Customer configuration", value: lines.join("\n").slice(0, 1024) });
   if (o.name) embed.addFields({ name: "Server name", value: `\`${o.name}\``, inline: true });
   embed.setTimestamp();
+  return embed;
+}
+
+function donationEmbed(p: {
+  amountCents: number; currency: string; provider: string; memo: string | null;
+  createdAt: Date; user: { username: string } | null;
+}) {
+  const message = p.memo?.replace(/^Donation:?\s*/i, "").trim();
+  const embed = new EmbedBuilder()
+    .setTitle("💝 New donation")
+    .setColor(0xeb459e)
+    .addFields(
+      { name: "From", value: p.user ? `\`${p.user.username}\`` : "Anonymous", inline: true },
+      { name: "Amount", value: money(p.amountCents, p.currency), inline: true },
+      { name: "Via", value: p.provider ? p.provider[0].toUpperCase() + p.provider.slice(1) : "—", inline: true },
+    )
+    .setTimestamp(p.createdAt);
+  if (message) embed.addFields({ name: "Message", value: message.slice(0, 1024) });
   return embed;
 }
 
@@ -243,7 +268,23 @@ async function main() {
   const { prisma } = await import("./prisma");
   const state = loadState();
   const seen = new Set(state.seenOrders);
+  const seenPayments = new Set(state.seenPayments);
   const lastUserAt = new Date(state.lastUserAt);
+
+  // One-time backfill: don't announce donations that were already paid before
+  // this feature existed (or before the bot last ran with it).
+  if (!state.paymentsPrimed) {
+    const existing = await prisma.payment.findMany({
+      where: { status: "paid", memo: { startsWith: "Donation" } },
+      select: { id: true },
+      take: 1000,
+    });
+    for (const p of existing) seenPayments.add(p.id);
+    state.seenPayments = [...seenPayments];
+    state.paymentsPrimed = true;
+    saveState(state);
+    console.log(`[discord-bot] Primed ${existing.length} existing donations — only new ones will be posted.`);
+  }
 
   // Prime the order list so we don't spam old orders on first run.
   if (!state.primed) {
@@ -409,6 +450,29 @@ async function main() {
       if (users.length) {
         state.lastUserAt = users[users.length - 1].createdAt.toISOString();
         lastUserAt.setTime(users[users.length - 1].createdAt.getTime());
+      }
+
+      // ---- New paid donations → activity channel ----
+      // Payment has no updatedAt, so scan a rolling 24h window of donations;
+      // the seenPayments set dedupes anything already announced.
+      const donations = await prisma.payment.findMany({
+        where: {
+          status: "paid",
+          memo: { startsWith: "Donation" },
+          createdAt: { gt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+        },
+        orderBy: { createdAt: "asc" },
+        take: 50,
+        select: {
+          id: true, amountCents: true, currency: true, provider: true, memo: true, createdAt: true,
+          user: { select: { username: true } },
+        },
+      });
+      for (const p of donations) {
+        if (seenPayments.has(p.id)) continue;
+        seenPayments.add(p.id);
+        state.seenPayments.push(p.id);
+        await post({ embeds: [donationEmbed(p)] });
       }
 
       // ---- New / updated orders ----
