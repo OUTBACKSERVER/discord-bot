@@ -12,6 +12,9 @@ Discord bot for OutbackServers. Polls the shared database for activity and also 
 
 **Alerts channel** (`DISCORD_ALERTS_CHANNEL_ID`, falls back to the activity channel):
 
+- 🎫 New support tickets
+- 🚨 Failed login attempts
+- 💰 Large purchases (≥ `DISCORD_LARGE_ORDER_CENTS`, default 50000)
 - 🟢/🟡/🔴/🟠 Node status changes (online, degraded, offline, major outage, maintenance)
 - Website / panel / bot service status changes (from the status monitor's `ServiceStatus` table)
 

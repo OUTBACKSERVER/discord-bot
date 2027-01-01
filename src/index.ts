@@ -4,6 +4,9 @@
  * Polls the database and posts to a Discord channel via the bot REST API:
  *   - new user signups
  *   - new paid donations
+ *   - new support tickets (alerts channel)
+ *   - failed login attempts (alerts channel)
+ *   - large purchases ≥ DISCORD_LARGE_ORDER_CENTS (alerts channel)
  *   - new paid orders (game servers, VPS, dedicated)
  *   - failed orders
  *   - node online/offline/degraded/maintenance transitions
@@ -39,10 +42,14 @@ const CHANNEL_ID = process.env.DISCORD_CHANNEL_ID;
 const ALERTS_CHANNEL_ID = process.env.DISCORD_ALERTS_CHANNEL_ID || CHANNEL_ID;
 const OWNER_ID = process.env.DISCORD_OWNER_ID;
 const POLL_MS = Number(process.env.DISCORD_BOT_POLL_MS ?? 15000);
+// Orders at or above this many cents (in the order's currency) also alert.
+const LARGE_ORDER_CENTS = Number(process.env.DISCORD_LARGE_ORDER_CENTS ?? 50000);
 const STATE_FILE = join(ROOT, ".discord-bot-state.json");
 
 type State = {
   lastUserAt: string;
+  lastTicketAt: string;
+  lastLoginCheckAt: string;
   seenOrders: string[];
   seenPayments: string[];
   nodeStatus: Record<string, string>;
@@ -59,14 +66,14 @@ function loadState(): State {
   try {
     if (existsSync(STATE_FILE)) {
       return {
-        lastUserAt: "", seenOrders: [], seenPayments: [], nodeStatus: {}, serviceStatus: {},
+        lastUserAt: "", lastTicketAt: "", lastLoginCheckAt: "", seenOrders: [], seenPayments: [], nodeStatus: {}, serviceStatus: {},
         svcSince: {}, nodeSince: {},
         ...JSON.parse(readFileSync(STATE_FILE, "utf8")),
       };
     }
   } catch {}
   return {
-    lastUserAt: new Date(0).toISOString(), seenOrders: [], seenPayments: [], nodeStatus: {}, serviceStatus: {},
+    lastUserAt: new Date(0).toISOString(), lastTicketAt: "", lastLoginCheckAt: "", seenOrders: [], seenPayments: [], nodeStatus: {}, serviceStatus: {},
     svcSince: {}, nodeSince: {},
   };
 }
@@ -188,6 +195,56 @@ function purchaseEmbed(o: {
   return embed;
 }
 
+function ticketEmbed(t: {
+  subject: string; category: string; priority: string; status: string;
+  createdAt: Date; username: string;
+}) {
+  const cat = t.category.replace(/_/g, " ");
+  return new EmbedBuilder()
+    .setTitle("🎫 New support ticket")
+    .setColor(0xfee75c)
+    .addFields(
+      { name: "Subject", value: t.subject.slice(0, 256), inline: false },
+      { name: "Customer", value: `\`${t.username}\``, inline: true },
+      { name: "Category", value: cat, inline: true },
+      { name: "Priority", value: t.priority.toLowerCase(), inline: true },
+    )
+    .setTimestamp(t.createdAt);
+}
+
+function failedLoginEmbed(l: {
+  ip: string | null; userAgent: string | null; createdAt: Date;
+  username: string | null; email: string | null;
+}) {
+  const who = l.username ?? l.email ?? "unknown account";
+  return new EmbedBuilder()
+    .setTitle("🚨 Failed login attempt")
+    .setColor(0xed4245)
+    .addFields(
+      { name: "Account", value: who ? `\`${who}\`` : "unknown", inline: true },
+      { name: "IP", value: l.ip ?? "unknown", inline: true },
+    )
+    .setDescription((l.userAgent ?? "").slice(0, 256) || "—")
+    .setTimestamp(l.createdAt);
+}
+
+function largeOrderEmbed(o: {
+  name: string; totalCents: number; currency: string; status: string;
+  product: { name: string; type: string }; game?: { name: string } | null; user: { username: string };
+}) {
+  const kind = o.game?.name ?? `${o.product.type === "dedicated" ? "Dedicated" : o.product.type === "vps" ? "VPS" : "Game"} — ${o.product.name}`;
+  return new EmbedBuilder()
+    .setTitle("💰 Large purchase")
+    .setColor(0xf0b232)
+    .addFields(
+      { name: "Item", value: kind, inline: false },
+      { name: "Customer", value: `\`${o.user.username}\``, inline: true },
+      { name: "Total", value: money(o.totalCents, o.currency), inline: true },
+      { name: "Status", value: statusLabel(o.status), inline: true },
+    )
+    .setTimestamp();
+}
+
 function donationEmbed(p: {
   amountCents: number; currency: string; provider: string; memo: string | null;
   createdAt: Date; user: { username: string } | null;
@@ -267,6 +324,11 @@ async function main() {
 
   const { prisma } = await import("./prisma");
   const state = loadState();
+
+  // New-ish features start from "now" so history isn't spammed.
+  if (!state.lastTicketAt) state.lastTicketAt = new Date().toISOString();
+  if (!state.lastLoginCheckAt) state.lastLoginCheckAt = new Date().toISOString();
+
   const seen = new Set(state.seenOrders);
   const seenPayments = new Set(state.seenPayments);
   const lastUserAt = new Date(state.lastUserAt);
@@ -475,6 +537,43 @@ async function main() {
         await post({ embeds: [donationEmbed(p)] });
       }
 
+      // ---- New support tickets → alerts channel ----
+      const tickets = await prisma.$queryRaw<{
+        id: string; subject: string; category: string; priority: string; status: string;
+        createdAt: Date; username: string;
+      }[]>`
+        SELECT t.id, t.subject, t.category, t.priority::text AS priority, t.status::text AS status,
+               t."createdAt", u.username
+        FROM "SupportTicket" t
+        JOIN "User" u ON u.id = t."userId"
+        WHERE t."createdAt" > ${new Date(state.lastTicketAt)}
+        ORDER BY t."createdAt" ASC
+        LIMIT 50`;
+      for (const t of tickets) {
+        await alert({ embeds: [ticketEmbed(t)] });
+      }
+      if (tickets.length) {
+        state.lastTicketAt = tickets[tickets.length - 1].createdAt.toISOString();
+      }
+
+      // ---- Failed logins → alerts channel ----
+      const failedLogins = await prisma.$queryRaw<{
+        id: string; ip: string | null; userAgent: string | null; createdAt: Date;
+        username: string | null; email: string | null;
+      }[]>`
+        SELECT l.id, l.ip, l."userAgent", l."createdAt", u.username, u.email
+        FROM "LoginHistory" l
+        LEFT JOIN "User" u ON u.id = l."userId"
+        WHERE l.success = false AND l."createdAt" > ${new Date(state.lastLoginCheckAt)}
+        ORDER BY l."createdAt" ASC
+        LIMIT 50`;
+      for (const l of failedLogins) {
+        await alert({ embeds: [failedLoginEmbed(l)] });
+      }
+      if (failedLogins.length) {
+        state.lastLoginCheckAt = failedLogins[failedLogins.length - 1].createdAt.toISOString();
+      }
+
       // ---- New / updated orders ----
       const orders = await prisma.order.findMany({
         where: {
@@ -499,6 +598,11 @@ async function main() {
         // VPS/dedicated purchases get a provisioning embed in the activity channel.
         if (isPlan && o.status !== "FAILED") {
           await post({ embeds: [purchaseEmbed({ ...o, orderId: o.id })] });
+        }
+
+        // Unusually large purchases also get a heads-up in the alerts channel.
+        if (o.status === "PAID" && o.totalCents >= LARGE_ORDER_CENTS) {
+          await alert({ embeds: [largeOrderEmbed(o)] });
         }
 
         if (o.status === "FAILED") {
