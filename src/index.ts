@@ -769,6 +769,11 @@ async function main() {
           };
           // Activity channel samples
           await post({ embeds: [signupEmbed({ username: "testuser", createdAt: new Date() })] });
+          await post({ embeds: [donationEmbed({
+            amountCents: 2500, currency: "AUD", provider: "stripe",
+            memo: "Donation: keep it up!", createdAt: new Date(),
+            user: { username: "testuser" },
+          })] });
           await post({ embeds: [orderEmbed(sampleOrder)] });
           await post({ embeds: [purchaseEmbed(samplePlanOrder)] });
           // Alerts channel samples
